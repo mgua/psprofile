@@ -90,6 +90,9 @@
 #			   corporate setups, etc.)
 #			   fixed an error in rendering menus with over 20 items
 #
+# jun 05 2026:	mgua, changed se to select venv in current folder and not in user home 
+#				folder like secd
+#
 # see https://github.com/mgua/psprofile.git
 #
 # save it in the file name specified by the $PROFILE variable
@@ -1338,28 +1341,31 @@ function lsll {
 
 function Select-VirtualEnvironment {
     # Function to select and activate a Python virtual environment
-    # Lists *venv* folders in the user's home directory
+    # Lists *venv* folders in the CURRENT folder
     # Uses the built-in Menu function for selection
     # Activates the selected environment
 
-    # Find *venv* folders in user home directory
-    $venvFolders = @(Get-ChildItem -Path $env:USERPROFILE -Directory -Filter "*venv*" | Select-Object -ExpandProperty Name)
+    # Resolve the current working directory (filesystem path)
+    $currentPath = (Get-Location).Path
+
+    # Find *venv* folders in the current folder
+    $venvFolders = @(Get-ChildItem -Path $currentPath -Directory -Filter "*venv*" | Select-Object -ExpandProperty Name)
 
     if ($venvFolders.Count -eq 0) {
-        Write-Host "No virtual environment folders found in $env:USERPROFILE" -ForegroundColor Yellow
+        Write-Host "No virtual environment folders found in $currentPath" -ForegroundColor Yellow
         return
     }
 
     # Use the Menu function for selection
     Write-Host ""
-    Write-Host "Virtual Environments in $env:USERPROFILE" -ForegroundColor Cyan
+    Write-Host "Virtual Environments in $currentPath" -ForegroundColor Cyan
     $selection = Menu $venvFolders "Select Environment"
     if ($selection -lt 0) { return }   # Escape pressed
 
     # Get the selected folder name
     $selectedEnv = $venvFolders[$selection]
     # Use nested Join-Path for compatibility with both PS 5.1 and PS Core 7+
-    $activateScript = Join-Path (Join-Path $env:USERPROFILE $selectedEnv) "Scripts\Activate.ps1"
+    $activateScript = Join-Path (Join-Path $currentPath $selectedEnv) "Scripts\Activate.ps1"
 
     if (Test-Path $activateScript) {
         # Deactivate current environment if one is active
