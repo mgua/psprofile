@@ -93,6 +93,10 @@
 # jun 05 2026:	mgua, changed se to select venv in current folder and not in user home 
 #				folder like secd
 #
+# jul 06 2026: mgua + claude: added fzf integrations aliases fzl fzv fzcd
+#                             PSReadLine version check at init, 
+#                             offers elevated update (omp issue #7152)
+#
 # see https://github.com/mgua/psprofile.git
 #
 # save it in the file name specified by the $PROFILE variable
@@ -217,6 +221,84 @@ if (-not $script:OmpThemePath) {
 #		slim
 #		slimfat		(slimfat.omp.json)
 
+# PSReadLine version check + guarded oh-my-posh init
+# jul 06 2026: mgua + claude
+#
+# oh-my-posh init registers PSReadLine key handlers using
+# Get-PSReadLineKeyHandler -Chord, which requires PSReadLine >= 2.1.
+# Windows PowerShell 5.1 ships PSReadLine 2.0.0 in-box, causing
+# "positional parameter cannot be found that accepts argument 'Spacebar'"
+# errors at every profile load. See oh-my-posh issue #7152.
+#
+# This check warns once at startup and offers to launch an elevated
+# PowerShell running the module update. Until updated, omp still
+# initializes but with its key-handler errors silenced (only the
+# transient prompt features are lost).
+
+# ======================================================================
+# PART 1: add this function near the top, e.g. after Resolve-OmpThemePath
+# ======================================================================
+
+$script:PSReadLineOk = $true
+
+function Test-PSReadLineVersion {
+    # returns $true if the loaded (or newest available) PSReadLine
+    # is recent enough for oh-my-posh key handler registration
+    $minVersion = [version]'2.1.0'
+
+    $psrl = Get-Module -Name PSReadLine
+    if (-not $psrl) {
+        # not loaded yet (rare at profile time): check what's installed
+        $psrl = Get-Module -Name PSReadLine -ListAvailable |
+                Sort-Object Version -Descending |
+                Select-Object -First 1
+    }
+
+    if ($psrl -and $psrl.Version -ge $minVersion) {
+        return $true
+    }
+
+    $curVer = if ($psrl) { $psrl.Version } else { 'not found' }
+    Write-Host ''
+    Write-Host "psprofile: PSReadLine $curVer detected, oh-my-posh needs >= $minVersion" -ForegroundColor Yellow
+    Write-Host '           (old versions cause Get-PSReadLineKeyHandler errors at startup)' -ForegroundColor Yellow
+    Write-Host '           fix: Install-Module -Name PSReadLine -Force -SkipPublisherCheck  (elevated)' -ForegroundColor Yellow
+
+    $ans = Read-Host '           launch elevated PowerShell to update PSReadLine now? [y/N]'
+    if ($ans -match '^[Yy]') {
+        $cmd = 'Install-Module -Name PSReadLine -Force -SkipPublisherCheck; ' +
+               'Write-Host ''PSReadLine updated. Close ALL PowerShell windows and reopen.'' -ForegroundColor Green; ' +
+               'Read-Host ''press Enter to close'''
+        try {
+            Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList '-NoProfile', '-Command', $cmd
+            Write-Host '           after the update completes, close ALL PowerShell windows and reopen' -ForegroundColor Cyan
+        } catch {
+            Write-Host '           elevation cancelled or failed, run the command manually as admin' -ForegroundColor Yellow
+        }
+    }
+    return $false
+}
+
+
+function Invoke-OmpInit {
+    # runs the oh-my-posh init scriptblock; when PSReadLine is too old,
+    # silence its non-terminating key-handler errors instead of spamming
+    if (-not $script:OmpThemePath) { return }
+
+    $ompInit = [ScriptBlock]::Create(
+        (oh-my-posh init pwsh --config $script:OmpThemePath --print) -join "`n"
+    )
+
+    if ($script:PSReadLineOk) {
+        & $ompInit
+    } else {
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = 'SilentlyContinue'
+        & $ompInit
+        $ErrorActionPreference = $oldEap
+    }
+}
+
 
 
 function Toggle-OhMyPosh {
@@ -250,7 +332,7 @@ function Toggle-OhMyPosh {
         
         if ($script:OmpThemePath -and (Test-Path $script:OmpThemePath)) {
             # Reactivate OMP
-            & ([ScriptBlock]::Create((oh-my-posh init pwsh --config $script:OmpThemePath --print) -join "`n"))
+            Invoke-OmpInit
             $script:OmpEnabled = $true
             Write-Host "Oh My Posh: ON ($($script:OmpThemePath | Split-Path -Leaf))" -ForegroundColor Green
         } else {
@@ -1617,6 +1699,211 @@ function Get-GitStatus {
     git status $args
 }
 
+# fzf layered search: fzl / fzv / fzcd
+# jul 06 2026: mgua + claude
+#
+#   fzl [path]           layered fzf search on files, prints selection(s)
+#                        (add -Multi to enable Tab multi-selection)
+#   fzv [path] [-Viewer] layered fzf search + view selected file, then back to search
+#                        viewer autodetected: less > bat > mcview > far > more
+#   fzcd [path]          layered fzf search on folders, cd to selection
+#
+#   keys inside fzf:
+#     type query         fzf extended syntax: foo  ^foo  foo$  'foo  !foo (AND between terms)
+#     Ctrl-L             freeze current matches as a new layer, start clean query on top
+#     Ctrl-B             back: drop last frozen layer
+#     Ctrl-P             toggle preview window (bat/type for files, dir for folders)
+#     Enter              accept (fzl: print, fzv: view and come back, fzcd: cd)
+#     Esc                quit
+#
+#   requires fzf (choco install fzf), fd recommended (choco install fd)
+#   fd is faster and respects .gitignore; fallback is Get-ChildItem -Recurse
+
+
+function Invoke-FzfLayers {
+    # Core engine: layered/incremental fzf search.
+    # Each Ctrl-L freezes the current matches (via fzf --filter) as the new
+    # input set, so following queries only search inside the survivors.
+    # A breadcrumb of frozen queries is shown in the fzf header.
+    param(
+        [string]$Path = '.',
+        [ValidateSet('File','Directory')]
+        [string]$ItemType = 'File',
+        [switch]$Multi,
+        [scriptblock]$OnSelect,     # if given: invoked per selected item, loop continues
+        [switch]$PreviewVisible     # start with preview window open
+    )
+
+    if (-not (Get-Command fzf -ErrorAction SilentlyContinue)) {
+        Write-Host 'fzl: fzf not found. Install with: choco install fzf (see psmenu -> I -> T)' -ForegroundColor Yellow
+        return
+    }
+
+    # ---- gather initial item list -------------------------------------
+    $haveFd = [bool](Get-Command fd -ErrorAction SilentlyContinue)
+    if ($haveFd) {
+        if ($ItemType -eq 'File') { $items = @(fd --type f . $Path) }
+        else                      { $items = @(fd --type d . $Path) }
+    } else {
+        if ($ItemType -eq 'File') {
+            $items = @(Get-ChildItem -Path $Path -Recurse -File -ErrorAction SilentlyContinue |
+                       ForEach-Object { $_.FullName })
+        } else {
+            $items = @(Get-ChildItem -Path $Path -Recurse -Directory -ErrorAction SilentlyContinue |
+                       ForEach-Object { $_.FullName })
+        }
+    }
+    if ($items.Count -eq 0) {
+        Write-Host "fzl: no items found under '$Path'" -ForegroundColor Yellow
+        return
+    }
+
+    # ---- preview command (fzf runs it through cmd.exe on windows) -----
+    if ($ItemType -eq 'File') {
+        if (Get-Command bat -ErrorAction SilentlyContinue) {
+            $preview = 'bat --color=always --style=numbers --line-range=:200 {}'
+        } else {
+            $preview = 'type {}'
+        }
+    } else {
+        $preview = 'dir {}'
+    }
+    if ($PreviewVisible) { $pwin = 'right,50%' } else { $pwin = 'right,50%,hidden' }
+
+    # utf8 so accented filenames survive the pipe to/from fzf
+    $oldEnc = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    try {
+        # layer stack: frozen queries + snapshot of items at each depth
+        $stack = New-Object 'System.Collections.Generic.List[string]'
+        $bases = New-Object 'System.Collections.Generic.List[object]'
+        $bases.Add($items)
+
+        while ($true) {
+            if ($stack.Count -gt 0) { $crumb = $stack -join ' > ' } else { $crumb = '(none)' }
+            $header = "layers: $crumb   [C-L freeze | C-B back | C-P preview | Enter pick | Esc quit]"
+            $prompt = 'L{0}> ' -f $stack.Count
+
+            $fzfArgs = @(
+                '--print-query'
+                '--expect=ctrl-l,ctrl-b'
+                '--header', $header
+                '--prompt', $prompt
+                '--preview', $preview
+                '--preview-window', $pwin
+                '--bind', 'ctrl-p:toggle-preview'
+            )
+            if ($Multi) { $fzfArgs += '--multi' }
+
+            $out  = @($items | fzf @fzfArgs)
+            $code = $LASTEXITCODE
+
+            if ($code -eq 130) { return }    # Esc / Ctrl-C: quit
+            if ($code -eq 2) {
+                Write-Host 'fzl: fzf reported an error' -ForegroundColor Red
+                return
+            }
+
+            # output layout with --print-query + --expect:
+            #   line 0: query, line 1: key pressed ('' = Enter), lines 2+: selection
+            $query = ''; $key = ''; $sel = @()
+            if ($out.Count -ge 1) { $query = $out[0] }
+            if ($out.Count -ge 2) { $key   = $out[1] }
+            if ($out.Count -ge 3) { $sel   = @($out[2..($out.Count - 1)]) }
+
+            if ($key -eq 'ctrl-l') {
+                # freeze: re-run current query non-interactively, matches become new base
+                if ($query) {
+                    $filtered = @($items | fzf --filter $query)
+                    if ($filtered.Count -gt 0) {
+                        $stack.Add($query)
+                        $bases.Add($filtered)
+                        $items = $filtered
+                    }
+                    # zero matches: silently ignore, freezing would leave nothing to search
+                }
+                continue
+            }
+
+            if ($key -eq 'ctrl-b') {
+                # back: pop last layer, restore previous item snapshot
+                if ($stack.Count -gt 0) {
+                    $stack.RemoveAt($stack.Count - 1)
+                    $bases.RemoveAt($bases.Count - 1)
+                    $items = $bases[$bases.Count - 1]
+                }
+                continue
+            }
+
+            # Enter
+            if ($sel.Count -eq 0) { continue }   # enter on empty match list: stay
+            if ($OnSelect) {
+                foreach ($s in $sel) { & $OnSelect $s }
+                continue                          # come back for another selection
+            }
+            return $sel
+        }
+    }
+    finally {
+        [Console]::OutputEncoding = $oldEnc
+    }
+}
+
+
+function Invoke-FzfView {
+    # fzv: layered search, view the selected file, return to search on viewer exit.
+    # Layer stack is preserved between viewings. Esc in fzf quits.
+    param(
+        [string]$Path = '.',
+        [string]$Viewer = ''    # force a viewer command; default: autodetect
+    )
+
+    $viewCmd = $null
+    if ($Viewer) {
+        if (Get-Command $Viewer -ErrorAction SilentlyContinue) {
+            $viewCmd = $Viewer
+        } else {
+            Write-Host "fzv: viewer '$Viewer' not found in PATH" -ForegroundColor Yellow
+            return
+        }
+    } else {
+        foreach ($cand in @('less', 'bat', 'mcview', 'far', 'more')) {
+            if (Get-Command $cand -ErrorAction SilentlyContinue) { $viewCmd = $cand; break }
+        }
+    }
+    if (-not $viewCmd) {
+        Write-Host 'fzv: no viewer found (tried less, bat, mcview, far, more)' -ForegroundColor Yellow
+        return
+    }
+
+    # closure so the scriptblock keeps $viewCmd when invoked inside the engine
+    $onSel = {
+        param($file)
+        switch ($viewCmd) {
+            'bat'   { bat --paging=always $file }
+            'far'   { far /v $file }
+            default { & $viewCmd $file }
+        }
+    }.GetNewClosure()
+
+    Invoke-FzfLayers -Path $Path -ItemType File -OnSelect $onSel -PreviewVisible
+}
+
+
+function Invoke-FzfCd {
+    # fzcd: layered search on folders, cd to the selected one
+    param([string]$Path = '.')
+
+    $sel = Invoke-FzfLayers -Path $Path -ItemType Directory
+    if ($sel) {
+        Set-Location -Path @($sel)[0]
+    }
+}
+
+
+Set-Alias -Name fzl  -Value Invoke-FzfLayers -Description 'fzf layered search on files, prints selection'
+Set-Alias -Name fzv  -Value Invoke-FzfView   -Description 'fzf layered search + view file (less/bat/mcview/far)'
+Set-Alias -Name fzcd -Value Invoke-FzfCd     -Description 'fzf layered search on folders, cd to selection'
 
 Set-Alias -Name pinstall -Value Profile-Install -Description "Install psprofile (symlink + git hook + unblock)"
 Set-Alias -Name la -Value Get-Alias -Description "List command Aliases defined in Powershell"
@@ -1677,13 +1964,16 @@ Set-Alias -Name sid -Value Select-Identity -Description "Switch SSH and Git iden
 #
 
 
+$script:PSReadLineOk = Test-PSReadLineVersion
+
 # Initialize Oh My Posh with the selected theme (only if theme was found)
 if ($script:OmpEnabled -and $script:OmpThemePath) {
-    & ([ScriptBlock]::Create((oh-my-posh init pwsh --config $script:OmpThemePath --print) -join "`n"))
+    Invoke-OmpInit
 } else {
-    # OMP disabled or theme not found - use default prompt
     $script:OmpEnabled = $false
 }
+
+
 
 Write-Host 'psprofile: Powershell profile manager. psmenu for help. See: https://github.com/mgua/psprofile'
 
