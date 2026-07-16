@@ -96,6 +96,22 @@
 # jul 06 2026: mgua + claude: added fzf integrations aliases fzl fzv fzcd
 #                             PSReadLine version check at init, 
 #                             offers elevated update (omp issue #7152)
+
+# jul 16 2026: mgua + claude: added wup (winget update all)
+#	wup: runs winget upgrade, parses the available upgrades (both the main
+#	table and the "require explicit targeting" one), lets the user choose
+#	packages to EXCLUDE (fzf multi-select if available, numbered fallback
+#	otherwise), then upgrades everything else unattended and prints a
+#	final report of what succeeded / failed / was skipped.
+#
+#	notes:
+#	- winget upgrade has no json output, so we parse the fixed-width table
+#	  using the column offsets of the header line (Name Id Version ...)
+#	- packages whose Id got truncated by winget (ellipsis) are reported
+#	  and skipped, since upgrading a truncated id would fail anyway.
+#	  (widen the terminal and rerun to catch them)
+#	- some installers may still pop a UAC prompt if the shell is not
+#	  elevated: that is between windows and the installer, not winget.
 #
 # see https://github.com/mgua/psprofile.git
 #
@@ -1901,6 +1917,191 @@ function Invoke-FzfCd {
 }
 
 
+ 
+function Get-WingetUpgradeList {
+    # Parses 'winget upgrade' output into objects: Name, Id, Version, Available, Explicit
+    # Explicit = $true for packages listed under "require explicit targeting"
+ 
+    $oldEnc = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    try {
+        $lines = @(winget upgrade 2>$null | ForEach-Object { $_ -replace "`r", '' })
+    } finally {
+        [Console]::OutputEncoding = $oldEnc
+    }
+ 
+    $pkgs = New-Object System.Collections.Generic.List[object]
+    $explicitSection = $false
+ 
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+ 
+        if ($line -match 'explicit targeting') { $explicitSection = $true; continue }
+ 
+        # header line of a table: fixed columns Name Id Version Available Source
+        if ($line -match '^Name\s+Id\s+Version\s+Available\s+Source') {
+            $idCol  = $line.IndexOf('Id')
+            $verCol = $line.IndexOf('Version')
+            $avCol  = $line.IndexOf('Available')
+            $srcCol = $line.IndexOf('Source')
+ 
+            $i += 2     # skip the ----- separator line
+            while ($i -lt $lines.Count) {
+                $row = $lines[$i]
+                # table ends at blank line or at the "NN upgrades available." summary
+                if ($row -notmatch '\S' -or $row -match 'upgrade(s)? available') { break }
+                if ($row.Length -gt $avCol) {
+                    $avail = if ($row.Length -gt $srcCol) {
+                        $row.Substring($avCol, $srcCol - $avCol).Trim()
+                    } else {
+                        $row.Substring($avCol).Trim()
+                    }
+                    $pkgs.Add([pscustomobject]@{
+                        Name      = $row.Substring(0, $idCol).Trim()
+                        Id        = $row.Substring($idCol, $verCol - $idCol).Trim()
+                        Version   = $row.Substring($verCol, $avCol - $verCol).Trim()
+                        Available = $avail
+                        Explicit  = $explicitSection
+                    })
+                }
+                $i++
+            }
+            # do not 'break': the explicit-targeting table (same header) may follow
+        }
+    }
+    return $pkgs
+}
+ 
+ 
+function Invoke-WingetUpdateAll {
+    # wup: interactive bulk winget upgrade with exclusions and final report
+ 
+    Write-Host 'wup: querying winget for available upgrades ...' -ForegroundColor Cyan
+    $pkgs = @(Get-WingetUpgradeList)
+ 
+    if ($pkgs.Count -eq 0) {
+        Write-Host 'wup: no upgrades available (or winget output not parseable).' -ForegroundColor Green
+        return
+    }
+ 
+    # ids truncated by winget (narrow console) cannot be targeted reliably
+    $truncated = @($pkgs | Where-Object { $_.Id -match ([char]0x2026) })   # ellipsis
+    if ($truncated.Count -gt 0) {
+        Write-Host 'wup: the following entries have a truncated Id and will be ignored' -ForegroundColor Yellow
+        Write-Host '     (widen the terminal window and rerun wup to include them):' -ForegroundColor Yellow
+        $truncated | ForEach-Object { Write-Host "       $($_.Name)  [$($_.Id)]" -ForegroundColor Yellow }
+        $pkgs = @($pkgs | Where-Object { $_.Id -notmatch ([char]0x2026) })
+        if ($pkgs.Count -eq 0) { return }
+    }
+ 
+    # ---- show list and choose exclusions -------------------------------------
+    $nameW = (($pkgs | ForEach-Object { $_.Name.Length }) | Measure-Object -Maximum).Maximum
+    $idW   = (($pkgs | ForEach-Object { $_.Id.Length })   | Measure-Object -Maximum).Maximum
+    $menu  = for ($n = 0; $n -lt $pkgs.Count; $n++) {
+        $p = $pkgs[$n]
+        $tag = if ($p.Explicit) { ' (explicit)' } else { '' }
+        '{0,3}  {1}  {2}  {3} -> {4}{5}' -f $n, $p.Name.PadRight($nameW), $p.Id.PadRight($idW), $p.Version, $p.Available, $tag
+    }
+ 
+    $excludedIdx = @()
+    $haveFzf = [bool](Get-Command fzf -ErrorAction SilentlyContinue)
+ 
+    if ($haveFzf) {
+        $oldEnc = [Console]::OutputEncoding
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        try {
+            $marked = @($menu | fzf --multi --layout=reverse --no-sort `
+                --prompt 'exclude> ' `
+                --header 'TAB: mark packages to SKIP | Enter: confirm | Esc: abort')
+            $fzfCode = $LASTEXITCODE
+        } finally {
+            [Console]::OutputEncoding = $oldEnc
+        }
+        if ($fzfCode -eq 130) {     # Esc / ctrl-c in fzf
+            Write-Host 'wup: aborted.' -ForegroundColor Yellow
+            return
+        }
+        $excludedIdx = @($marked | ForEach-Object { [int]($_ -replace '^\s*(\d+).*', '$1') })
+    } else {
+        Write-Host ''
+        Write-Host 'Available upgrades:' -ForegroundColor Cyan
+        $menu | ForEach-Object { Write-Host "  $_" }
+        Write-Host ''
+        $ans = Read-Host 'Numbers to EXCLUDE (comma/space separated, empty = none, q = abort)'
+        if ($ans -match '^\s*q') {
+            Write-Host 'wup: aborted.' -ForegroundColor Yellow
+            return
+        }
+        if ($ans -match '\d') {
+            $excludedIdx = @($ans -split '[,\s]+' | Where-Object { $_ -match '^\d+$' } |
+                ForEach-Object { [int]$_ } | Where-Object { $_ -lt $pkgs.Count })
+        }
+    }
+ 
+    $skipped  = @($excludedIdx | ForEach-Object { $pkgs[$_] })
+    $toUpdate = @()
+    for ($n = 0; $n -lt $pkgs.Count; $n++) {
+        if ($excludedIdx -notcontains $n) { $toUpdate += $pkgs[$n] }
+    }
+ 
+    if ($toUpdate.Count -eq 0) {
+        Write-Host 'wup: everything excluded, nothing to do.' -ForegroundColor Yellow
+        return
+    }
+ 
+    # ---- confirmation ---------------------------------------------------------
+    Write-Host ''
+    Write-Host ("wup: will upgrade {0} package(s):" -f $toUpdate.Count) -ForegroundColor Cyan
+    $toUpdate | ForEach-Object { Write-Host ("  {0}  ({1} -> {2})" -f $_.Id, $_.Version, $_.Available) }
+    if ($skipped.Count -gt 0) {
+        Write-Host ("wup: skipping {0} package(s):" -f $skipped.Count) -ForegroundColor DarkGray
+        $skipped | ForEach-Object { Write-Host ("  {0}" -f $_.Id) -ForegroundColor DarkGray }
+    }
+    $go = Read-Host 'Proceed? [Y/n]'
+    if ($go -match '^\s*n') {
+        Write-Host 'wup: aborted.' -ForegroundColor Yellow
+        return
+    }
+ 
+    # ---- unattended upgrade loop ----------------------------------------------
+    $ok = @(); $ko = @()
+    $k = 0
+    foreach ($p in $toUpdate) {
+        $k++
+        Write-Host ''
+        Write-Host ("[{0}/{1}] upgrading {2} ({3} -> {4}) ..." -f $k, $toUpdate.Count, $p.Id, $p.Version, $p.Available) -ForegroundColor Cyan
+        winget upgrade --id $p.Id --exact --silent `
+            --accept-source-agreements --accept-package-agreements `
+            --disable-interactivity
+        $code = $LASTEXITCODE
+        if ($code -eq 0) {
+            $ok += $p
+        } else {
+            $ko += [pscustomobject]@{ Pkg = $p; Code = $code }
+        }
+    }
+ 
+    # ---- final report -----------------------------------------------------------
+    Write-Host ''
+    Write-Host '================ wup report ================' -ForegroundColor Cyan
+    Write-Host ("  upgraded ok : {0}" -f $ok.Count) -ForegroundColor Green
+    if ($skipped.Count -gt 0) {
+        Write-Host ("  skipped     : {0}  ({1})" -f $skipped.Count, (($skipped | ForEach-Object { $_.Id }) -join ', ')) -ForegroundColor DarkGray
+    }
+    if ($ko.Count -gt 0) {
+        Write-Host ("  FAILED      : {0}" -f $ko.Count) -ForegroundColor Red
+        foreach ($f in $ko) {
+            Write-Host ("    {0}  ({1} -> {2})  exit code 0x{3:X8}" -f $f.Pkg.Id, $f.Pkg.Version, $f.Pkg.Available, $f.Code) -ForegroundColor Red
+        }
+        Write-Host '    (rerun individually with: winget upgrade --id <Id> for details)' -ForegroundColor Red
+    } else {
+        Write-Host '  no failures.' -ForegroundColor Green
+    }
+    Write-Host '============================================' -ForegroundColor Cyan
+}
+ 
+
+
 Set-Alias -Name fzl  -Value Invoke-FzfLayers -Description 'fzf layered search on files, prints selection'
 Set-Alias -Name fzv  -Value Invoke-FzfView   -Description 'fzf layered search + view file (less/bat/mcview/far)'
 Set-Alias -Name fzcd -Value Invoke-FzfCd     -Description 'fzf layered search on folders, cd to selection'
@@ -1945,6 +2146,8 @@ Set-Alias -Name oo -Value Toggle-OhMyPosh -Description "Toggle Oh My Posh prompt
 Set-Alias -Name omp -Value Toggle-OhMyPosh -Description "Toggle Oh My Posh prompt on/off"
 
 Set-Alias -Name sid -Value Select-Identity -Description "Switch SSH and Git identity profiles"
+
+Set-Alias -Name wup -Value Invoke-WingetUpdateAll -Description "winget update all: choose exclusions, unattended upgrade, final report"
 
 
 # the following line invokes oh-my-posh
