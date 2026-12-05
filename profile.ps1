@@ -1670,10 +1670,14 @@ Set-Alias -Name sid -Value Select-Identity -Description "Switch SSH and Git iden
 # & ([ScriptBlock]::Create((oh-my-posh init pwsh --config "$env:USERPROFILE\oh-my-posh\themes\slimfat.omp.json" --print) -join "`n"))
 #
 
-
 # Initialize Oh My Posh with the selected theme (only if theme was found)
 if ($script:OmpEnabled -and $script:OmpThemePath) {
-    & ([ScriptBlock]::Create((oh-my-posh init pwsh --config $script:OmpThemePath --print) -join "`n"))
+	# mgua 20261205: commented next line and added the subsequent until "else"
+    # & ([ScriptBlock]::Create((oh-my-posh init pwsh --config $script:OmpThemePath --print) -join "`n"))
+	[Console]::OutputEncoding = [Text.Encoding]::UTF8
+	function prompt {
+    	oh-my-posh print primary --config "$script:OmpThemePath" 
+	}
 } else {
     # OMP disabled or theme not found - use default prompt
     $script:OmpEnabled = $false
