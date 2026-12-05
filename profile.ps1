@@ -2166,7 +2166,6 @@ Set-Alias -Name wup -Value Invoke-WingetUpdateAll -Description "winget update al
 # & ([ScriptBlock]::Create((oh-my-posh init pwsh --config "$env:USERPROFILE\oh-my-posh\themes\slimfat.omp.json" --print) -join "`n"))
 #
 
-
 $script:PSReadLineOk = Test-PSReadLineVersion
 
 # Initialize Oh My Posh with the selected theme (only if theme was found)
@@ -2175,8 +2174,6 @@ if ($script:OmpEnabled -and $script:OmpThemePath) {
 } else {
     $script:OmpEnabled = $false
 }
-
-
 
 Write-Host 'psprofile: Powershell profile manager. psmenu for help. See: https://github.com/mgua/psprofile'
 
